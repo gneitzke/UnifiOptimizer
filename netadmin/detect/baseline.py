@@ -81,7 +81,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:  # avoid a hard import cycle; Repository is only a type here
     from netadmin.store.repository import Repository
@@ -233,21 +233,20 @@ class Baselines:
         """Build a Baselines with default parameters bound to ``repo``."""
         return cls(repo)
 
-    def rebind(self, repo: "Repository") -> "Baselines":
-        """The same baselines (same parameters) bound to another connection.
+    def config(self) -> dict[str, Any]:
+        """This instance's parameters as plain keyword arguments.
 
-        The daemon's 5-minute pass runs in a worker thread with its own
-        connection to the store; this keeps its settings identical to the
-        instance the detectors read through.
+        The daemon's 5-minute pass runs in its own process with its own
+        connection; ``Baselines(other_repo, **bl.config())`` there keeps its
+        settings identical to the instance the detectors read through.
         """
-        return type(self)(
-            repo,
-            alpha=self.alpha,
-            min_samples=self.min_samples,
-            quantile_lookback_s=self.quantile_lookback_s,
-            quantile_max_samples=self.quantile_max_samples,
-            backfill_aware=self.backfill_aware,
-        )
+        return {
+            "alpha": self.alpha,
+            "min_samples": self.min_samples,
+            "quantile_lookback_s": self.quantile_lookback_s,
+            "quantile_max_samples": self.quantile_max_samples,
+            "backfill_aware": self.backfill_aware,
+        }
 
     # ------------------------------------------------------------------ #
     # Read path

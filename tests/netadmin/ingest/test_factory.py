@@ -386,9 +386,9 @@ async def test_supervisor_task_start_and_stop() -> None:
 
 
 async def test_baseline_job_runs_off_the_loop_and_lands_its_writes(repo: Repository) -> None:
-    # The real pass (no fakes) runs in a worker thread on its own connection; what
-    # it writes must be committed and visible to the loop's store, and the run is
-    # recorded as ok like every other analysis job.
+    # The real pass (no fakes) runs in its worker process on its own connection;
+    # what it writes must be committed and visible to the loop's store, and the
+    # run is recorded as ok like every other analysis job.
     from netadmin.store.repository import SampleReading
 
     ap = repo.upsert_entity(
@@ -416,16 +416,31 @@ async def test_baseline_job_runs_off_the_loop_and_lands_its_writes(repo: Reposit
     assert stats[("_meta", "watermark")] == float(first + 240)
 
 
+async def test_baseline_pass_runs_in_its_own_process(repo: Repository) -> None:
+    # A worker THREAD still shares the daemon's GIL, and the fold is pure-Python
+    # number work: on the live box health went from 0.14 s to 1.1-1.4 s during
+    # every pass. The pass must run in a separate process.
+    import os
+
+    from netadmin.detect.baseline import Baselines
+    from netadmin.ingest.factory import _baseline_pass_off_loop
+
+    config = Baselines.for_repository(repo).config()
+    result = await _baseline_pass_off_loop(repo.db_file, repo.site_id, config, int(time.time()))
+    assert result is not None, "the pass reported nothing about where it ran"
+    assert result.worker_pid != os.getpid(), "the pass ran inside the daemon's process"
+
+
 async def test_baseline_pass_reads_one_snapshot_despite_collector_commits(
-    repo: Repository, monkeypatch: pytest.MonkeyPatch
+    repo: Repository, monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     # The collector commits a poll's samples, then (no await between) its live
     # poll_run. A pass that ran on the loop could never see one without the other.
     # Off the loop it can, unless it reads one snapshot: without one, samples that
     # land mid-pass look backfill-only (their hour has no live poll_run yet), are
     # skipped for the EWMA, and the watermark moves past them for good.
-    from netadmin.detect.baseline import Baselines
     from netadmin.store.repository import SampleReading
+    from tests.netadmin import baseline_fakes
 
     ap = repo.upsert_entity(
         Entity(entity_type=EntityType.AP, native_id="aa:bb:cc:dd:ee:0a", name="ap-10"), ts=0
@@ -436,35 +451,26 @@ async def test_baseline_pass_reads_one_snapshot_despite_collector_commits(
     repo.record_samples([SampleReading(ap, "rssi", old_ts, -60.0)])
     sid = repo.get_series(ap, "rssi")
     late_ts = now - 30  # a newer hour, committed by the "collector" mid-pass
-    store_file = repo.db_file
-    real_live_hours = Baselines._live_hours
-    landed: list[bool] = []
 
-    def live_hours_then_collector_commits(self: Baselines, now_ts: int):  # type: ignore[no-untyped-def]
-        hours = real_live_hours(self, now_ts)
-        if not landed:
-            other = Repository.open(store_file, migrate=False)
-            try:
-                other.record_samples([SampleReading(ap, "rssi", late_ts, -70.0)])
-                other.record_poll_run(job="fast_device", ok=True, ts=late_ts, source="live")
-            finally:
-                other.close()
-            landed.append(True)
-        return hours
-
-    monkeypatch.setattr(Baselines, "_live_hours", live_hours_then_collector_commits)
+    pid_file = tmp_path / "worker.pid"
+    monkeypatch.setenv(baseline_fakes.ENV_PID_FILE, str(pid_file))
+    monkeypatch.setenv(baseline_fakes.ENV_STORE, repo.db_file)
+    monkeypatch.setenv(baseline_fakes.ENV_ENTITY, str(ap))
+    monkeypatch.setenv(baseline_fakes.ENV_LATE_TS, str(late_ts))
 
     built = build_components(_configured(), repo)
     try:
         job = built.scheduler.get_job("baseline")
         assert job is not None
+        monkeypatch.setattr(factory, "_PLAN_AND_WRITE", baseline_fakes.midpass_commit_plan)
         await job.func()  # sees only the old sample; the late one is for next time
-        await job.func()  # folds the late sample, now with its live poll_run
+        monkeypatch.undo()
+        await job.func()  # the real pass folds the late sample, now with its poll_run
     finally:
         if built.scheduler.running:
             built.scheduler.shutdown(wait=False)
 
-    assert landed, "the simulated collector commit never happened"
+    assert pid_file.exists(), "the simulated collector commit never ran"
     runs = repo.read_poll_runs("baseline", 0, 2**63 - 1)
     assert [int(r["ok"]) for r in runs[-2:]] == [1, 1], runs[-1]["error"]
     stats = {(r["bucket"], r["stat"]): float(r["value"]) for r in repo.get_baselines(sid)}
@@ -472,32 +478,32 @@ async def test_baseline_pass_reads_one_snapshot_despite_collector_commits(
     assert stats[("all", "n")] == 2.0, "the sample committed mid-pass was never folded"
 
 
-async def test_cancelled_baseline_pass_still_closes_its_connection(
-    repo: Repository, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+async def test_cancelled_baseline_pass_lets_its_worker_finish_and_exit(
+    repo: Repository,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path,
 ) -> None:
-    # Shutdown cancels a running job. The worker thread keeps going, so its
-    # connection must still be closed on that thread, and the cancel is logged.
-    import sqlite3
-    import threading
+    # Shutdown cancels a running job. The worker process finishes its step, closes
+    # its connection and exits on its own; the cancel itself is logged.
+    import os
 
-    from netadmin.detect.baseline import Baselines
+    from tests.netadmin import baseline_fakes
 
-    started = threading.Event()
-    seen: list[sqlite3.Connection] = []
+    pid_file = tmp_path / "worker.pid"
+    monkeypatch.setenv(baseline_fakes.ENV_PID_FILE, str(pid_file))
+    monkeypatch.setenv(baseline_fakes.ENV_BURN_S, "0.5")
+    monkeypatch.setattr(factory, "_PLAN_AND_WRITE", baseline_fakes.cpu_burn_plan)
 
-    def slow_plan(self: Baselines, now_ts: int) -> tuple[int, list]:
-        seen.append(self.repo.connection)
-        started.set()
-        time.sleep(0.3)
-        return 0, []
-
-    monkeypatch.setattr(Baselines, "plan_update", slow_plan)
     built = build_components(_configured(), repo)
     try:
         job = built.scheduler.get_job("baseline")
         assert job is not None
         task = asyncio.create_task(job.func())
-        assert await asyncio.to_thread(started.wait, 5), "the pass never started"
+        deadline = time.monotonic() + 30
+        while not pid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert pid_file.exists(), "the pass never started"
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -505,14 +511,36 @@ async def test_cancelled_baseline_pass_still_closes_its_connection(
         if built.scheduler.running:
             built.scheduler.shutdown(wait=False)
 
-    deadline = time.monotonic() + 5
-    closed = False
-    while time.monotonic() < deadline and not closed:
+    worker_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 15
+    alive = True
+    while alive and time.monotonic() < deadline:
         try:
-            seen[0].total_changes  # raises once the connection is closed
-        except sqlite3.ProgrammingError:
-            closed = True
+            os.kill(worker_pid, 0)
+        except ProcessLookupError:
+            alive = False
         else:
             await asyncio.sleep(0.05)
-    assert closed, "the cancelled pass left its worker connection open"
+    assert not alive, "the cancelled pass left its worker process running"
     assert "analysis job baseline cancelled" in caplog.text
+
+
+async def test_slow_snapshot_pin_fails_the_pass_instead_of_freezing_the_loop(
+    repo: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The loop blocks while the worker pins its snapshot (normally ~1 ms). That
+    # wait is bounded: a worker slower than the limit fails the pass, recorded like
+    # any other failure, rather than freezing health and the collector.
+    monkeypatch.setattr(factory, "_PIN_TIMEOUT_S", 0.0)  # no worker answers in 0 s
+    built = build_components(_configured(), repo)
+    try:
+        job = built.scheduler.get_job("baseline")
+        assert job is not None
+        await job.func()
+    finally:
+        if built.scheduler.running:
+            built.scheduler.shutdown(wait=False)
+
+    runs = repo.read_poll_runs("baseline", 0, 2**63 - 1)
+    assert runs and int(runs[-1]["ok"]) == 0
+    assert "did not pin its snapshot" in str(runs[-1]["error"])
