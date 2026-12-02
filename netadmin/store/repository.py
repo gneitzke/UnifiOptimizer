@@ -360,6 +360,20 @@ class Repository:
         """The underlying connection (for tests and advanced callers)."""
         return self._conn
 
+    @property
+    def db_file(self) -> str:
+        """The database file this repository's connection has open.
+
+        For work that must open its own connection to the same store, such as an
+        analysis pass in a worker thread (a sqlite3 connection belongs to the
+        thread that made it). Raises when the store has no file (an in-memory
+        database), because a second connection could not reach the same data.
+        """
+        for row in self._conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                return str(row[2])
+        raise RuntimeError("the store has no database file; a second connection cannot reach it")
+
     def close(self) -> None:
         self._conn.close()
 
@@ -2778,6 +2792,22 @@ class Repository:
                 "ON CONFLICT(series_id, bucket, stat) DO UPDATE SET "
                 "  value=excluded.value, updated_ts=excluded.updated_ts",
                 (series_id, bucket, stat, value, ts),
+            )
+
+    def upsert_baselines(self, rows: Iterable[tuple[int, str, str, float, int]]) -> None:
+        """Upsert many ``(series_id, bucket, stat, value, updated_ts)`` rows in one
+        write transaction (or the one already open).
+
+        The baseline pass computes a whole cycle first and lands it here, so the
+        write lock is held only for these inserts, never for its reads.
+        """
+        with self._write() as conn:
+            conn.executemany(
+                "INSERT INTO baselines (series_id, bucket, stat, value, updated_ts) "
+                "VALUES (?,?,?,?,?) "
+                "ON CONFLICT(series_id, bucket, stat) DO UPDATE SET "
+                "  value=excluded.value, updated_ts=excluded.updated_ts",
+                rows,
             )
 
     def get_baseline(self, series_id: int, bucket: str, stat: str) -> Optional[float]:

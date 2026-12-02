@@ -308,3 +308,83 @@ def test_gap_tolerant_across_missed_hours(repo: Repository, ap_entity_id: int) -
     assert band.n == 2
     # 10 then 30 with alpha=0.5 -> mean 20.
     assert band.mean == pytest.approx(20.0)
+
+
+# --------------------------------------------------------------------------- #
+# Cost: the pass must stay cheap on a big store (live outage, 2026-12)
+# --------------------------------------------------------------------------- #
+
+
+def test_series_without_samples_is_skipped(repo: Repository, ap_entity_id: int) -> None:
+    # A series row with no samples yet has no newest sample; it must be skipped,
+    # not crash the candidates scan.
+    repo.connection.execute(
+        "INSERT INTO series (entity_id, metric) VALUES (?, ?)", (ap_entity_id, "rssi")
+    )
+    record_gauge(repo, ap_entity_id, "noise", [(100, 2.0)])
+    bl = Baselines(repo, alpha=0.5, min_samples=1)
+    assert bl.update_from_recent(now_ts=200) == 1
+
+
+def _vm_steps(repo: Repository, fn) -> int:
+    """SQLite virtual-machine steps spent inside ``fn`` (a cost count, not a clock)."""
+    steps = 0
+
+    def tick() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    repo.connection.set_progress_handler(tick, 1)
+    try:
+        fn()
+    finally:
+        repo.connection.set_progress_handler(None, 1)
+    return steps
+
+
+def test_candidates_scan_does_not_grow_with_stored_samples(
+    repo: Repository, ap_entity_id: int
+) -> None:
+    # Finding which series have new samples must cost about one index lookup per
+    # series, whatever the retention. The old JOIN ... GROUP BY stepped every
+    # samples row: 7 s idle and ~36 s on the live 44M-row store, every 5 minutes.
+    bl = Baselines(repo, alpha=0.5, min_samples=1)
+    metrics = ("rssi", "noise", "cu_total")
+    for m in metrics:
+        record_gauge(repo, ap_entity_id, m, [(60 * i, float(i)) for i in range(50)])
+    small = _vm_steps(repo, lambda: bl._series_needing_update(10**9))
+
+    for m in metrics:
+        record_gauge(repo, ap_entity_id, m, [(60 * i, float(i)) for i in range(50, 5_000)])
+    big = _vm_steps(repo, lambda: bl._series_needing_update(10**9))
+
+    # 100x the samples; allow a little slack for B-tree depth, never linear growth.
+    assert big < small * 2, f"candidates scan grew from {small} to {big} VM steps"
+
+
+def test_write_lock_is_held_only_for_the_writes(repo: Repository, ap_entity_id: int) -> None:
+    # The pass runs beside the collector, which writes every minute. All reading and
+    # folding happens before the write transaction opens; inside it there are only
+    # the baseline upserts, so other writers wait milliseconds, not the whole pass.
+    for m in ("rssi", "cu_total"):  # cu_total is diurnal: hour buckets too
+        record_gauge(repo, ap_entity_id, m, [(600 * i, float(i % 7)) for i in range(40)])
+
+    statements: list[str] = []
+    repo.connection.set_trace_callback(statements.append)
+    try:
+        Baselines(repo, alpha=0.5, min_samples=1).update_from_recent(now_ts=10**6)
+    finally:
+        repo.connection.set_trace_callback(None)
+
+    begins = [i for i, s in enumerate(statements) if s.strip().upper().startswith("BEGIN")]
+    assert len(begins) == 1, f"expected one write transaction, saw {len(begins)}"
+    end = next(
+        i
+        for i, s in enumerate(statements)
+        if i > begins[0] and s.strip().upper().startswith(("COMMIT", "ROLLBACK"))
+    )
+    inside = [s.strip() for s in statements[begins[0] + 1 : end]]
+    assert inside, "the transaction wrote nothing"
+    reads = [s for s in inside if not s.upper().startswith("INSERT INTO BASELINES")]
+    assert not reads, f"work done while holding the write lock: {reads[:3]}"

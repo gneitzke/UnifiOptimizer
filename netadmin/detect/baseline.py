@@ -233,6 +233,22 @@ class Baselines:
         """Build a Baselines with default parameters bound to ``repo``."""
         return cls(repo)
 
+    def rebind(self, repo: "Repository") -> "Baselines":
+        """The same baselines (same parameters) bound to another connection.
+
+        The daemon's 5-minute pass runs in a worker thread with its own
+        connection to the store; this keeps its settings identical to the
+        instance the detectors read through.
+        """
+        return type(self)(
+            repo,
+            alpha=self.alpha,
+            min_samples=self.min_samples,
+            quantile_lookback_s=self.quantile_lookback_s,
+            quantile_max_samples=self.quantile_max_samples,
+            backfill_aware=self.backfill_aware,
+        )
+
     # ------------------------------------------------------------------ #
     # Read path
     # ------------------------------------------------------------------ #
@@ -283,35 +299,65 @@ class Baselines:
         Gap-tolerant: a missed hour advances the watermark without corrupting
         state; backfill-aware per the module docstring. Returns the number of
         series whose baselines were updated.
+
+        Two phases, so the store's write lock is held only for the writes. First
+        every read and fold runs on plain autocommit reads, collecting the final
+        value of each ``(series, bucket, stat)`` in memory; then one ``BEGIN
+        IMMEDIATE`` writes them all and commits (still all-or-nothing). The pass
+        runs beside the collector, which writes every minute: holding the lock
+        across the reads made that writer wait for the whole pass. Reading
+        outside the transaction is safe because the scheduler never overlaps two
+        runs of this job, and each series' rows are computed from one read of its
+        own state, so they land as a consistent set.
+        """
+        updated, writes = self.plan_update(now_ts)
+        if writes:
+            self.repo.upsert_baselines(writes)
+        return updated
+
+    def plan_update(self, now_ts: int) -> tuple[int, list["_BaselineRow"]]:
+        """The read-and-fold half of :meth:`update_from_recent`; writes nothing.
+
+        Returns ``(series updated, rows to upsert)``. A caller running this off the
+        event loop reads it inside one read transaction (one snapshot) and ends
+        that transaction before handing the rows to
+        :meth:`~netadmin.store.repository.Repository.upsert_baselines`.
         """
         live_hours = self._live_hours(now_ts) if self.backfill_aware else None
         candidates = self._series_needing_update(now_ts)
 
+        writes: list[_BaselineRow] = []
         updated = 0
-        # One write transaction for the whole cycle: every upsert_baseline rides
-        # this single BEGIN IMMEDIATE instead of committing on its own.
-        with self.repo.transaction():
-            for series_id, metric, watermark in candidates:
-                if self._process_series(series_id, metric, watermark, now_ts, live_hours):
-                    updated += 1
-        return updated
+        for series_id, metric, watermark in candidates:
+            if self._process_series(series_id, metric, watermark, now_ts, live_hours, writes):
+                updated += 1
+        return updated, writes
 
     def _series_needing_update(self, now_ts: int) -> list[tuple[int, str, int]]:
         """(series_id, metric, watermark) for series with a fresh sample <= now.
 
-        One aggregate query over ``samples`` gives the newest ts per series; a
+        A correlated ``MAX(ts)`` subquery per series gives the newest ts; a
         series is a candidate only when that exceeds its stored watermark. The
         watermark is read per series from the reserved ``_meta`` bucket.
+
+        The subquery form matters: it hits SQLite's min/max optimization on the
+        ``samples`` primary key ``(series_id, ts)``, one B-tree descent per
+        series, so it costs the same whatever the retention. The old ``JOIN ...
+        GROUP BY`` aggregate stepped every ``samples`` row instead (7 s idle and
+        about 36 s live on a 44M-row store, every 5 minutes). A series with no
+        samples answers NULL and is skipped.
         """
         rows = self._conn.execute(
-            "SELECT se.series_id AS sid, se.metric AS metric, MAX(s.ts) AS mx "
-            "FROM series se JOIN samples s ON s.series_id = se.series_id "
-            "WHERE s.ts <= ? "
-            "GROUP BY se.series_id, se.metric",
+            "SELECT se.series_id AS sid, se.metric AS metric, "
+            "(SELECT MAX(s.ts) FROM samples s "
+            " WHERE s.series_id = se.series_id AND s.ts <= ?) AS mx "
+            "FROM series se",
             (now_ts,),
         ).fetchall()
         out: list[tuple[int, str, int]] = []
         for row in rows:
+            if row["mx"] is None:
+                continue  # a series with no samples yet: nothing to fold
             sid = int(row["sid"])
             mx = int(row["mx"])
             watermark = self._watermark(sid)
@@ -349,8 +395,9 @@ class Baselines:
         watermark: int,
         now_ts: int,
         live_hours: Optional[set[int]],
+        writes: list["_BaselineRow"],
     ) -> bool:
-        """Fold one series' new samples; recompute its touched buckets. -> updated?"""
+        """Fold one series' new samples; queue its rows on ``writes``. -> updated?"""
         new_rows = self._conn.execute(
             "SELECT ts, value FROM samples "
             "WHERE series_id = ? AND ts > ? AND ts <= ? ORDER BY ts",
@@ -360,9 +407,10 @@ class Baselines:
             return False
 
         diurnal = metric in DIURNAL_METRICS
-        # Buckets that received at least one folded sample this cycle -> their
-        # quantiles need recomputing. 'all' is folded for every series.
-        touched: set[str] = set()
+        # Buckets that received at least one folded sample this cycle, with their
+        # running EWMA state. Their quantiles need recomputing; 'all' is folded for
+        # every series.
+        folds: dict[str, _Fold] = {}
         max_ts = watermark
 
         for row in new_rows:
@@ -376,53 +424,67 @@ class Baselines:
                 if hour_start not in live_hours:
                     continue
 
-            self._fold(series_id, _ALL, value, ts)
-            touched.add(_ALL)
+            self._fold(folds, series_id, _ALL, value, ts)
             if diurnal:
-                hb = hour_label(ts)
-                self._fold(series_id, hb, value, ts)
-                touched.add(hb)
+                self._fold(folds, series_id, hour_label(ts), value, ts)
 
-        for bucket in touched:
-            self._recompute_quantiles(series_id, bucket, diurnal, now_ts)
+        for bucket, fold in folds.items():
+            writes.append((series_id, bucket, _STAT_MEAN, fold.mean, fold.ts))
+            writes.append((series_id, bucket, _STAT_VAR, fold.var, fold.ts))
+            writes.append((series_id, bucket, _STAT_N, float(fold.n), fold.ts))
+            self._recompute_quantiles(series_id, bucket, diurnal, now_ts, writes)
 
         # Advance the watermark past everything examined this cycle, even samples
         # skipped as backfill-only, so a gap never stalls and nothing reprocesses.
-        self.repo.upsert_baseline(
-            series_id, _META_BUCKET, _STAT_WATERMARK, float(max_ts), ts=now_ts
-        )
-        return bool(touched)
+        writes.append((series_id, _META_BUCKET, _STAT_WATERMARK, float(max_ts), now_ts))
+        return bool(folds)
 
-    def _fold(self, series_id: int, bucket: str, value: float, ts: int) -> None:
+    def _fold(
+        self, folds: dict[str, "_Fold"], series_id: int, bucket: str, value: float, ts: int
+    ) -> None:
         """Fold one sample into a bucket's EWMA mean/variance and count.
 
         Recurrence (Finch, incremental weighted mean/variance): the first sample
         seeds ``mean=value, var=0, n=1``; thereafter ``diff = x - mean``,
         ``incr = alpha*diff``, ``mean += incr``, ``var = (1-alpha)*(var +
-        diff*incr)``, ``n += 1``.
+        diff*incr)``, ``n += 1``. The bucket's stored state is read once, on its
+        first sample this cycle; later samples fold into the in-memory state.
         """
-        n_prev = self.repo.get_baseline(series_id, bucket, _STAT_N)
-        if n_prev is None:
-            mean, var, n = value, 0.0, 1
-        else:
-            mean = self.repo.get_baseline(series_id, bucket, _STAT_MEAN) or 0.0
-            var = self.repo.get_baseline(series_id, bucket, _STAT_VAR) or 0.0
-            diff = value - mean
-            incr = self.alpha * diff
-            mean = mean + incr
-            var = (1.0 - self.alpha) * (var + diff * incr)
-            n = int(n_prev) + 1
-        self.repo.upsert_baseline(series_id, bucket, _STAT_MEAN, mean, ts=ts)
-        self.repo.upsert_baseline(series_id, bucket, _STAT_VAR, var, ts=ts)
-        self.repo.upsert_baseline(series_id, bucket, _STAT_N, float(n), ts=ts)
+        fold = folds.get(bucket)
+        if fold is None:
+            n_prev = self.repo.get_baseline(series_id, bucket, _STAT_N)
+            if n_prev is None:
+                folds[bucket] = _Fold(mean=value, var=0.0, n=1, ts=ts)
+                return
+            fold = _Fold(
+                mean=self.repo.get_baseline(series_id, bucket, _STAT_MEAN) or 0.0,
+                var=self.repo.get_baseline(series_id, bucket, _STAT_VAR) or 0.0,
+                n=int(n_prev),
+                ts=ts,
+            )
+            folds[bucket] = fold
+        diff = value - fold.mean
+        incr = self.alpha * diff
+        fold.mean = fold.mean + incr
+        fold.var = (1.0 - self.alpha) * (fold.var + diff * incr)
+        fold.n += 1
+        fold.ts = ts
 
-    def _recompute_quantiles(self, series_id: int, bucket: str, diurnal: bool, now_ts: int) -> None:
+    def _recompute_quantiles(
+        self,
+        series_id: int,
+        bucket: str,
+        diurnal: bool,
+        now_ts: int,
+        writes: list["_BaselineRow"],
+    ) -> None:
         """Recompute P05/P50/P95 over a bounded recent window of raw samples.
 
         For ``'all'`` the window is the last :attr:`quantile_lookback_s` seconds
         (capped at :attr:`quantile_max_samples` newest rows). For an hour bucket
         the same window is additionally filtered to samples whose hour-of-day
         matches, so an ``h14`` band reflects 2 pm behaviour across recent days.
+        The three rows are queued on ``writes``.
         """
         start = now_ts - self.quantile_lookback_s
         if bucket == _ALL:
@@ -452,12 +514,20 @@ class Baselines:
         if not rows:
             return
         values = sorted(float(r["value"]) for r in rows)
-        self.repo.upsert_baseline(
-            series_id, bucket, _STAT_P05, _percentile(values, 0.05), ts=now_ts
-        )
-        self.repo.upsert_baseline(
-            series_id, bucket, _STAT_P50, _percentile(values, 0.50), ts=now_ts
-        )
-        self.repo.upsert_baseline(
-            series_id, bucket, _STAT_P95, _percentile(values, 0.95), ts=now_ts
-        )
+        writes.append((series_id, bucket, _STAT_P05, _percentile(values, 0.05), now_ts))
+        writes.append((series_id, bucket, _STAT_P50, _percentile(values, 0.50), now_ts))
+        writes.append((series_id, bucket, _STAT_P95, _percentile(values, 0.95), now_ts))
+
+
+# One queued baselines row: (series_id, bucket, stat, value, updated_ts).
+_BaselineRow = tuple[int, str, str, float, int]
+
+
+@dataclass
+class _Fold:
+    """A bucket's running EWMA state during one pass (see :meth:`Baselines._fold`)."""
+
+    mean: float
+    var: float
+    n: int
+    ts: int  # the last folded sample's ts, written as the rows' updated_ts
