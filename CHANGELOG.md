@@ -4,6 +4,24 @@ All notable changes to UnifiOptimizer are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `/api/health` and the web UI stopped answering for about 36 seconds every
+  5 minutes on a large store. The `baseline` analysis pass ran its database work
+  on the event-loop thread the API server shares, so every request waited for the
+  whole pass, and an external health probe with a timeout read the daemon as
+  down. Two causes, both fixed:
+  - Finding which series have new samples used a `JOIN ... GROUP BY` that stepped
+    every row of `samples` (7 s idle, about 36 s live on a 44M-row store). It now
+    asks each series for its newest sample through the primary key, which costs
+    the same at any retention (0.016 s on the same store).
+  - The pass now runs in a worker thread with its own connection, as
+    ARCHITECTURE.md section 3 always said heavy analysis should. It also folds
+    the whole cycle in memory first and writes it in one short transaction, so the
+    collector's every-minute writes no longer wait behind it either.
+
 ## [0.8.2] — 2026-09-23
 
 ### Changed

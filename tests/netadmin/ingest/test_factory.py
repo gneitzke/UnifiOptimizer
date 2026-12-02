@@ -8,6 +8,7 @@ network, subprocess, or dnspython is touched.
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -382,3 +383,136 @@ async def test_supervisor_task_start_and_stop() -> None:
     assert task.state == "running"
     await task.stop()
     assert task.state == "stopped"
+
+
+async def test_baseline_job_runs_off_the_loop_and_lands_its_writes(repo: Repository) -> None:
+    # The real pass (no fakes) runs in a worker thread on its own connection; what
+    # it writes must be committed and visible to the loop's store, and the run is
+    # recorded as ok like every other analysis job.
+    from netadmin.store.repository import SampleReading
+
+    ap = repo.upsert_entity(
+        Entity(entity_type=EntityType.AP, native_id="aa:bb:cc:dd:ee:09", name="ap-9"), ts=0
+    )
+    now = int(time.time())
+    first = now - 600
+    repo.record_samples(SampleReading(ap, "rssi", first + 60 * i, -60.0 - i) for i in range(5))
+    sid = repo.get_series(ap, "rssi")
+
+    built = build_components(_configured(), repo)
+    try:
+        job = built.scheduler.get_job("baseline")
+        assert job is not None
+        await job.func()
+    finally:
+        if built.scheduler.running:
+            built.scheduler.shutdown(wait=False)
+
+    runs = repo.read_poll_runs("baseline", 0, 2**63 - 1)
+    assert runs, "the baseline pass recorded no poll_run"
+    assert int(runs[-1]["ok"]) == 1, runs[-1]["error"]
+    stats = {(r["bucket"], r["stat"]): float(r["value"]) for r in repo.get_baselines(sid)}
+    assert stats[("all", "n")] == 5.0
+    assert stats[("_meta", "watermark")] == float(first + 240)
+
+
+async def test_baseline_pass_reads_one_snapshot_despite_collector_commits(
+    repo: Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The collector commits a poll's samples, then (no await between) its live
+    # poll_run. A pass that ran on the loop could never see one without the other.
+    # Off the loop it can, unless it reads one snapshot: without one, samples that
+    # land mid-pass look backfill-only (their hour has no live poll_run yet), are
+    # skipped for the EWMA, and the watermark moves past them for good.
+    from netadmin.detect.baseline import Baselines
+    from netadmin.store.repository import SampleReading
+
+    ap = repo.upsert_entity(
+        Entity(entity_type=EntityType.AP, native_id="aa:bb:cc:dd:ee:0a", name="ap-10"), ts=0
+    )
+    now = int(time.time())
+    old_ts = now - 2 * 3600  # an earlier, live hour that is already settled
+    repo.record_poll_run(job="fast_device", ok=True, ts=old_ts, source="live")
+    repo.record_samples([SampleReading(ap, "rssi", old_ts, -60.0)])
+    sid = repo.get_series(ap, "rssi")
+    late_ts = now - 30  # a newer hour, committed by the "collector" mid-pass
+    store_file = repo.db_file
+    real_live_hours = Baselines._live_hours
+    landed: list[bool] = []
+
+    def live_hours_then_collector_commits(self: Baselines, now_ts: int):  # type: ignore[no-untyped-def]
+        hours = real_live_hours(self, now_ts)
+        if not landed:
+            other = Repository.open(store_file, migrate=False)
+            try:
+                other.record_samples([SampleReading(ap, "rssi", late_ts, -70.0)])
+                other.record_poll_run(job="fast_device", ok=True, ts=late_ts, source="live")
+            finally:
+                other.close()
+            landed.append(True)
+        return hours
+
+    monkeypatch.setattr(Baselines, "_live_hours", live_hours_then_collector_commits)
+
+    built = build_components(_configured(), repo)
+    try:
+        job = built.scheduler.get_job("baseline")
+        assert job is not None
+        await job.func()  # sees only the old sample; the late one is for next time
+        await job.func()  # folds the late sample, now with its live poll_run
+    finally:
+        if built.scheduler.running:
+            built.scheduler.shutdown(wait=False)
+
+    assert landed, "the simulated collector commit never happened"
+    runs = repo.read_poll_runs("baseline", 0, 2**63 - 1)
+    assert [int(r["ok"]) for r in runs[-2:]] == [1, 1], runs[-1]["error"]
+    stats = {(r["bucket"], r["stat"]): float(r["value"]) for r in repo.get_baselines(sid)}
+    assert stats[("_meta", "watermark")] == float(late_ts)
+    assert stats[("all", "n")] == 2.0, "the sample committed mid-pass was never folded"
+
+
+async def test_cancelled_baseline_pass_still_closes_its_connection(
+    repo: Repository, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Shutdown cancels a running job. The worker thread keeps going, so its
+    # connection must still be closed on that thread, and the cancel is logged.
+    import sqlite3
+    import threading
+
+    from netadmin.detect.baseline import Baselines
+
+    started = threading.Event()
+    seen: list[sqlite3.Connection] = []
+
+    def slow_plan(self: Baselines, now_ts: int) -> tuple[int, list]:
+        seen.append(self.repo.connection)
+        started.set()
+        time.sleep(0.3)
+        return 0, []
+
+    monkeypatch.setattr(Baselines, "plan_update", slow_plan)
+    built = build_components(_configured(), repo)
+    try:
+        job = built.scheduler.get_job("baseline")
+        assert job is not None
+        task = asyncio.create_task(job.func())
+        assert await asyncio.to_thread(started.wait, 5), "the pass never started"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if built.scheduler.running:
+            built.scheduler.shutdown(wait=False)
+
+    deadline = time.monotonic() + 5
+    closed = False
+    while time.monotonic() < deadline and not closed:
+        try:
+            seen[0].total_changes  # raises once the connection is closed
+        except sqlite3.ProgrammingError:
+            closed = True
+        else:
+            await asyncio.sleep(0.05)
+    assert closed, "the cancelled pass left its worker connection open"
+    assert "analysis job baseline cancelled" in caplog.text

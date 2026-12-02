@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -350,7 +351,11 @@ def _utcnow_ts() -> int:
 
 
 def _firewalled(
-    store: Repository, job_name: str, work: Callable[[int], object]
+    store: Repository,
+    job_name: str,
+    work: Callable[[int], object],
+    *,
+    is_async: bool = False,
 ) -> Callable[[], Awaitable[None]]:
     """Wrap a sync analysis body in the collector's exception-firewall pattern.
 
@@ -361,6 +366,12 @@ def _firewalled(
     can never kill the scheduler and a gap is a recorded failure, not a stall. The
     detector passes record their own poll_runs; this covers ``baseline`` /
     ``sle_minutes`` whose bodies do not.
+
+    ``is_async=True`` takes a coroutine body and awaits it. That is how heavy
+    analysis runs (ARCHITECTURE.md section 3): the body hands its work to a
+    worker thread and awaits it, so the loop keeps serving the API and the
+    collector (see :func:`_baseline_pass_off_loop`). The ``poll_runs`` row is
+    still written here, on the loop, through ``store``.
     """
 
     async def _run() -> None:
@@ -369,8 +380,16 @@ def _firewalled(
         ok = False
         error: Optional[str] = None
         try:
-            work(ts)
+            if is_async:
+                await work(ts)  # type: ignore[misc]
+            else:
+                work(ts)
             ok = True
+        except asyncio.CancelledError:
+            # Shutdown, not a failure: the store may already be closing, so no
+            # poll_run is written. Say so rather than vanish.
+            logger.warning("analysis job %s cancelled before it finished", job_name)
+            raise
         except Exception as exc:  # noqa: BLE001 - the firewall must catch everything
             error = repr(exc)[:500]
             logger.exception("analysis job %s failed", job_name)
@@ -381,6 +400,89 @@ def _firewalled(
             logger.exception("failed to record poll_run for %s", job_name)
 
     return _run
+
+
+async def _baseline_pass_off_loop(store_file: str, site_id: str, baselines: Any, ts: int) -> None:
+    """Run one baseline pass in a worker thread, reading one snapshot of the store.
+
+    The pass reads up to ``quantile_max_samples`` rows per touched bucket for
+    every series with new samples: seconds on a big store. On the loop thread
+    that stalled every request (``/api/health`` included) for the whole pass, so
+    it runs in its own thread with its own connection (a sqlite3 connection
+    belongs to the thread that opened it; the pass never touches the loop's
+    store). Three steps, all on one dedicated thread:
+
+    1. Open the connection (awaited; the loop keeps running).
+    2. Pin the read snapshot (``BEGIN`` plus a first read) while the loop thread
+       is held here, a fraction of a millisecond. This is the point the old
+       on-loop pass ran at, and it matters: the collector commits a poll's
+       samples and then its live ``poll_runs`` row with no await between, so the
+       loop is never between those two commits while it is here. A snapshot taken
+       freely from the thread could land between them, see samples whose hour is
+       not yet live, skip them as backfill and move the watermark past them for
+       good. Anything committed after the snapshot is the next pass's.
+    3. Read and fold inside the snapshot, end it, then write every row in one
+       short ``BEGIN IMMEDIATE`` (awaited). The snapshot is ended first because
+       a write cannot upgrade a stale read transaction.
+
+    A failure in any step raises here, so the firewall logs it and records a
+    failed run. Cleanup does not depend on this coroutine finishing: a final
+    close is always queued on the worker thread, after every step already
+    queued, so the connection is closed even when the job is cancelled at
+    shutdown. A step that keeps running after a cancel logs its own failure,
+    because nothing is left awaiting it.
+    """
+    from netadmin.detect.baseline import Baselines
+
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="netadmin-baseline")
+
+    def _open() -> Repository:
+        return Repository.open(store_file, site_id=site_id, migrate=False)
+
+    def _pin_snapshot(repo: Repository) -> None:
+        conn = repo.connection
+        conn.execute("BEGIN")
+        conn.execute("SELECT 1 FROM poll_runs LIMIT 1").fetchall()
+
+    def _plan_and_write(repo: Repository) -> None:
+        pass_baselines: Baselines = baselines.rebind(repo)
+        _, rows = pass_baselines.plan_update(ts)
+        repo.connection.execute("COMMIT")  # end the read snapshot before writing
+        if rows:
+            repo.upsert_baselines(rows)
+
+    def _close(opened: "Future[Repository]") -> None:
+        # Runs last on the worker thread. Closing an already-closed connection is
+        # a no-op; closing one mid-transaction rolls it back.
+        if opened.cancelled() or opened.exception() is not None:
+            return
+        try:
+            opened.result().close()
+        except Exception:  # noqa: BLE001 - nothing awaits this step; say so in the log
+            logger.exception("baseline pass could not close its worker connection")
+
+    def _log_if_orphaned(step: "Future[None]") -> None:
+        if not step.cancelled() and step.exception() is not None:
+            logger.error(
+                "baseline pass failed on its worker thread after the job was cancelled",
+                exc_info=step.exception(),
+            )
+
+    opened = executor.submit(_open)
+    try:
+        worker = await asyncio.wrap_future(opened)
+        # Deliberately blocking: the loop must not run while the snapshot is
+        # pinned (see step 2). BEGIN + one indexed read; readers do not wait in WAL.
+        executor.submit(_pin_snapshot, worker).result()
+        step = executor.submit(_plan_and_write, worker)
+        try:
+            await asyncio.wrap_future(step)
+        except asyncio.CancelledError:
+            step.add_done_callback(_log_if_orphaned)
+            raise
+    finally:
+        executor.submit(_close, opened)
+        executor.shutdown(wait=False)
 
 
 def _recompute_sle_after_backfill(
@@ -432,9 +534,10 @@ def _add_analysis_jobs(
 ) -> None:
     """Wire detection + baselines + SLE onto the collector's one scheduler.
 
-    All four analysis surfaces run in the single daemon process on the event-loop
-    thread (ARCHITECTURE.md section 3), against the same loop-bound store the
-    collector writes to:
+    All four analysis surfaces run in the single daemon process (ARCHITECTURE.md
+    section 3). The light ones run on the event-loop thread against the same
+    loop-bound store the collector writes to; the heavy ``baseline`` pass runs in
+    a worker thread on its own connection so the API keeps answering:
 
     * ``detect_fast|window|detect_daily`` — the three detector tiers, registered by
       :func:`~netadmin.detect.engine.schedule_detection`; each pass records its own
@@ -473,9 +576,12 @@ def _add_analysis_jobs(
     schedule_detection(engine, scheduler=scheduler, daily_hour=int(det.daily_hour))
 
     bucket_s = int(sle_job.cfg.bucket_seconds)
+    # Resolved now, on the loop thread, so a store with no file fails the wiring
+    # loudly instead of failing every 5-minute pass.
+    store_file = store.db_file
 
-    def _baseline_work(ts: int) -> None:
-        baselines.update_from_recent(ts)
+    async def _baseline_work(ts: int) -> None:
+        await _baseline_pass_off_loop(store_file, store.site_id, baselines, ts)
 
     def _sle_work(ts: int) -> None:
         # The last complete bucket: the bucket containing ``ts`` is still filling.
@@ -483,7 +589,11 @@ def _add_analysis_jobs(
 
     now = datetime.now(timezone.utc)
     analysis_jobs = [
-        (JOB_BASELINE, _firewalled(store, JOB_BASELINE, _baseline_work), int(det.baseline_s)),
+        (
+            JOB_BASELINE,
+            _firewalled(store, JOB_BASELINE, _baseline_work, is_async=True),
+            int(det.baseline_s),
+        ),
         (
             JOB_SLE_MINUTES,
             _firewalled(store, JOB_SLE_MINUTES, _sle_work),
