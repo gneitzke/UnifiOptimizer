@@ -17,10 +17,13 @@ All notable changes to UnifiOptimizer are recorded here. The format follows
     every row of `samples` (7 s idle, about 36 s live on a 44M-row store). It now
     asks each series for its newest sample through the primary key, which costs
     the same at any retention (0.016 s on the same store).
-  - The pass now runs in a worker thread with its own connection, as
-    ARCHITECTURE.md section 3 always said heavy analysis should. It also folds
-    the whole cycle in memory first and writes it in one short transaction, so the
-    collector's every-minute writes no longer wait behind it either.
+  - The pass now runs in its own worker process with its own connection, as
+    ARCHITECTURE.md section 3 always said heavy analysis should run off the
+    loop. A worker thread was tried first and was not enough: the fold is
+    pure-Python number work that holds the GIL, so health still took 1.1 to
+    1.4 s during every pass. The pass also folds the whole cycle in memory
+    first and writes it in one short transaction, so the collector's
+    every-minute writes no longer wait behind it either.
 
 ## [0.8.2] — 2026-09-23
 

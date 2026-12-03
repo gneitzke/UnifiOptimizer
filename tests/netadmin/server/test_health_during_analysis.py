@@ -4,30 +4,38 @@ Regression guard for a live outage: the 5-minute ``baseline`` job ran its sync
 store work directly on the event-loop thread the API server shares, so for the
 whole pass (36 s per cycle on a 44M-row store) every request, ``/api/health``
 included, sat unanswered and an external health probe with an 8 s timeout read
-the daemon as down. ARCHITECTURE.md section 3 says heavy analysis runs in a
-thread executor; this test holds the job to that.
+the daemon as down.
 
-The pass is made deterministically slow by patching the baseline fold to sleep,
-so the test measures where the work runs, not how fast a machine is.
+Moving the pass to a worker thread was not enough: its fold is pure-Python
+number work that holds the GIL, so health still slowed from 0.14 s to 1.1-1.4 s
+during every pass on the live box. The pass now runs in its own process. This
+test uses a pass that burns CPU in pure Python (not a sleep, which releases the
+GIL and would hide the problem).
 """
 
 from __future__ import annotations
 
 import asyncio
-import threading
+import os
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+import netadmin.ingest.factory as factory
 from netadmin.config import Settings
-from netadmin.detect.baseline import Baselines
 from netadmin.ingest.factory import build_components
 from netadmin.store.repository import Repository
+from tests.netadmin import baseline_fakes
 
-PASS_S = 1.5  # how long the patched baseline pass holds whatever thread it runs on
-HEALTH_BUDGET_S = 1.0  # health must answer inside the pass, not after it (slack for busy CI)
+BURN_S = 2.0  # how long the fake pass holds a CPU
+# Median of five health requests during the pass, against the idle median
+# measured in the same test (so a slow runner moves both). Idle they took 0-4 ms
+# on this tiny store; with the fake pass in a thread, 130-220 ms (GIL); in its
+# own process, about idle.
+HEALTH_SLACK_S = 0.05
 
 
 def _configured() -> Settings:
@@ -35,20 +43,16 @@ def _configured() -> Settings:
 
 
 @pytest.mark.asyncio
-async def test_health_answers_while_the_baseline_pass_runs(
-    app: Any, seeded_store: Repository, monkeypatch: pytest.MonkeyPatch
+async def test_health_answers_while_a_cpu_heavy_baseline_pass_runs(
+    app: Any,
+    seeded_store: Repository,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    loop_thread = threading.get_ident()
-    ran_on: list[int] = []
-    pass_started = threading.Event()
-
-    def slow_plan(self: Baselines, now_ts: int) -> tuple[int, list]:
-        ran_on.append(threading.get_ident())
-        pass_started.set()
-        time.sleep(PASS_S)  # stands in for a long read-and-fold over a big store
-        return 0, []
-
-    monkeypatch.setattr(Baselines, "plan_update", slow_plan)
+    pid_file = tmp_path / "worker.pid"
+    monkeypatch.setenv(baseline_fakes.ENV_PID_FILE, str(pid_file))
+    monkeypatch.setenv(baseline_fakes.ENV_BURN_S, str(BURN_S))
+    monkeypatch.setattr(factory, "_PLAN_AND_WRITE", baseline_fakes.cpu_burn_plan)
 
     built = build_components(_configured(), seeded_store)
     try:
@@ -56,29 +60,40 @@ async def test_health_answers_while_the_baseline_pass_runs(
         assert job is not None
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            started = time.monotonic()
+            idle = []
+            for _ in range(5):
+                started = time.monotonic()
+                await client.get("/api/health")
+                idle.append(time.monotonic() - started)
             pass_task = asyncio.create_task(job.func())
-            # Ask for health only once the pass is really underway. Yielding is
-            # what lets the job start; a job that runs on the loop thread holds
-            # it right here for the whole pass.
-            deadline = started + 5 * PASS_S
-            while not pass_started.is_set() and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
-            assert pass_started.is_set(), "the baseline pass never started"
-            resp = await client.get("/api/health")
-            elapsed = time.monotonic() - started
+            # Wait until the fake pass is really burning (process start-up is
+            # not what this test measures), then time one health request.
+            deadline = time.monotonic() + 30
+            while not pid_file.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert pid_file.exists(), "the baseline pass never started"
+            await asyncio.sleep(0.2)  # well inside the burn
+            timings = []
+            for _ in range(5):
+                started = time.monotonic()
+                resp = await client.get("/api/health")
+                timings.append(time.monotonic() - started)
+                assert resp.status_code == 200
             still_running = not pass_task.done()
             await pass_task
     finally:
         if built.scheduler.running:
             built.scheduler.shutdown(wait=False)
 
-    assert resp.status_code == 200
-    assert ran_on, "the baseline pass never ran"
-    assert elapsed < HEALTH_BUDGET_S, f"/api/health took {elapsed:.2f}s during the pass"
     assert still_running, "health only answered after the baseline pass finished"
-    assert ran_on[0] != loop_thread, "the baseline pass ran on the event-loop thread"
+    idle_median = sorted(idle)[len(idle) // 2]
+    median = sorted(timings)[len(timings) // 2]
+    assert median < idle_median + HEALTH_SLACK_S, (
+        f"/api/health took {median * 1000:.0f} ms during the pass "
+        f"({idle_median * 1000:.0f} ms idle)"
+    )
+    assert int(pid_file.read_text()) != os.getpid(), "the pass ran in the daemon's process"
 
     # The pass still records its run like every other analysis job.
     rows = seeded_store.read_poll_runs("baseline", 0, 2**63 - 1)
-    assert rows and int(rows[-1]["ok"]) == 1
+    assert rows and int(rows[-1]["ok"]) == 1, rows[-1]["error"] if rows else "no poll_run"

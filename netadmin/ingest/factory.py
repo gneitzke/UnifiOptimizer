@@ -21,8 +21,11 @@ unavailable subsystem rather than crashing (a health endpoint that honestly says
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -30,6 +33,7 @@ from typing import Any, Awaitable, Callable, Optional
 from netadmin.config import Settings
 from netadmin.domain.entities import Entity
 from netadmin.domain.types import EntityType
+from netadmin.ingest import baseline_process
 from netadmin.ingest.backfill import REPORT_METRICS, Backfiller
 from netadmin.ingest.collector import Collector, build_scheduler
 from netadmin.ingest.events import EventListener as EventsListener
@@ -369,7 +373,7 @@ def _firewalled(
 
     ``is_async=True`` takes a coroutine body and awaits it. That is how heavy
     analysis runs (ARCHITECTURE.md section 3): the body hands its work to a
-    worker thread and awaits it, so the loop keeps serving the API and the
+    worker process and awaits it, so the loop keeps serving the API and the
     collector (see :func:`_baseline_pass_off_loop`). The ``poll_runs`` row is
     still written here, on the loop, through ``store``.
     """
@@ -402,87 +406,119 @@ def _firewalled(
     return _run
 
 
-async def _baseline_pass_off_loop(store_file: str, site_id: str, baselines: Any, ts: int) -> None:
-    """Run one baseline pass in a worker thread, reading one snapshot of the store.
+@dataclass(frozen=True)
+class BaselinePassResult:
+    """What one off-loop baseline pass did, and where it ran."""
+
+    updated: int  # series whose baselines changed
+    worker_pid: int  # the worker process it ran in (never the daemon's own)
+
+
+# The worker's read-fold-write step. A module attribute so tests can swap in a
+# stand-in the spawned worker can import by name (a monkeypatch made in the test
+# process never reaches the worker). Production always runs the real one.
+_PLAN_AND_WRITE: Callable[[int, dict[str, Any]], int] = baseline_process.plan_and_write
+
+# Longest the event loop may wait for the worker to pin its read snapshot.
+# Normally about a millisecond; a worker stuck longer fails the pass instead.
+_PIN_TIMEOUT_S = 2.0
+
+
+def _log_if_orphaned(step: "Future[Any]") -> None:
+    """Done-callback for a worker step nobody awaits any more (its job was cancelled)."""
+    if not step.cancelled() and step.exception() is not None:
+        logger.error(
+            "baseline pass failed in its worker process after the job was cancelled",
+            exc_info=step.exception(),
+        )
+
+
+def _log_close_failure(closing: "Future[None]") -> None:
+    if not closing.cancelled() and closing.exception() is not None:
+        logger.error(
+            "baseline pass could not close its worker connection",
+            exc_info=closing.exception(),
+        )
+
+
+async def _baseline_pass_off_loop(
+    store_file: str, site_id: str, config: dict[str, Any], ts: int
+) -> BaselinePassResult:
+    """Run one baseline pass in its own worker process, reading one snapshot.
 
     The pass reads up to ``quantile_max_samples`` rows per touched bucket for
-    every series with new samples: seconds on a big store. On the loop thread
-    that stalled every request (``/api/health`` included) for the whole pass, so
-    it runs in its own thread with its own connection (a sqlite3 connection
-    belongs to the thread that opened it; the pass never touches the loop's
-    store). Three steps, all on one dedicated thread:
+    every series with new samples and folds them in pure Python: seconds of CPU
+    on a big store. On the loop thread that stalled every request
+    (``/api/health`` included) for the whole pass. In a worker thread it still
+    held the GIL, so health went from 0.14 s to 1.1-1.4 s during each pass on a
+    44M-row store. A spawned process has its own interpreter and its own GIL,
+    and its own connection to the store (the pass never touches the loop's
+    store). Spawned, not forked: the daemon runs threads, and forking a
+    threaded process is unsafe. The steps (:mod:`netadmin.ingest.baseline_process`),
+    all in one worker process:
 
-    1. Open the connection (awaited; the loop keeps running).
+    1. Start the worker and open its connection (awaited; the loop keeps running).
     2. Pin the read snapshot (``BEGIN`` plus a first read) while the loop thread
-       is held here, a fraction of a millisecond. This is the point the old
-       on-loop pass ran at, and it matters: the collector commits a poll's
-       samples and then its live ``poll_runs`` row with no await between, so the
-       loop is never between those two commits while it is here. A snapshot taken
-       freely from the thread could land between them, see samples whose hour is
-       not yet live, skip them as backfill and move the watermark past them for
-       good. Anything committed after the snapshot is the next pass's.
+       is held here: one round trip to the worker, about a millisecond. This is
+       the point the old on-loop pass ran at, and it matters: the collector
+       commits a poll's samples and then its live ``poll_runs`` row with no
+       await between, so the loop is never between those two commits while it
+       is here. A snapshot taken freely could land between them, see samples
+       whose hour is not yet live, skip them as backfill and move the watermark
+       past them for good. Anything committed after the snapshot is the next
+       pass's.
     3. Read and fold inside the snapshot, end it, then write every row in one
-       short ``BEGIN IMMEDIATE`` (awaited). The snapshot is ended first because
-       a write cannot upgrade a stale read transaction.
+       short ``BEGIN IMMEDIATE`` (awaited).
 
-    A failure in any step raises here, so the firewall logs it and records a
-    failed run. Cleanup does not depend on this coroutine finishing: a final
-    close is always queued on the worker thread, after every step already
-    queued, so the connection is closed even when the job is cancelled at
-    shutdown. A step that keeps running after a cancel logs its own failure,
-    because nothing is left awaiting it.
+    A failure in any step (a crashed worker included: the pool reports it
+    broken) raises here, so the firewall logs it and records a failed run.
+    Cleanup does not depend on this coroutine finishing: a final close is always
+    queued after every step already queued, and the pool is shut down without
+    waiting, so the worker finishes its queue, closes its connection and exits
+    even when the job is cancelled at shutdown. A step that keeps running after
+    a cancel logs its own failure, because nothing is left awaiting it.
     """
-    from netadmin.detect.baseline import Baselines
-
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="netadmin-baseline")
-
-    def _open() -> Repository:
-        return Repository.open(store_file, site_id=site_id, migrate=False)
-
-    def _pin_snapshot(repo: Repository) -> None:
-        conn = repo.connection
-        conn.execute("BEGIN")
-        conn.execute("SELECT 1 FROM poll_runs LIMIT 1").fetchall()
-
-    def _plan_and_write(repo: Repository) -> None:
-        pass_baselines: Baselines = baselines.rebind(repo)
-        _, rows = pass_baselines.plan_update(ts)
-        repo.connection.execute("COMMIT")  # end the read snapshot before writing
-        if rows:
-            repo.upsert_baselines(rows)
-
-    def _close(opened: "Future[Repository]") -> None:
-        # Runs last on the worker thread. Closing an already-closed connection is
-        # a no-op; closing one mid-transaction rolls it back.
-        if opened.cancelled() or opened.exception() is not None:
-            return
-        try:
-            opened.result().close()
-        except Exception:  # noqa: BLE001 - nothing awaits this step; say so in the log
-            logger.exception("baseline pass could not close its worker connection")
-
-    def _log_if_orphaned(step: "Future[None]") -> None:
-        if not step.cancelled() and step.exception() is not None:
-            logger.error(
-                "baseline pass failed on its worker thread after the job was cancelled",
-                exc_info=step.exception(),
-            )
-
-    opened = executor.submit(_open)
+    pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+    plan = _PLAN_AND_WRITE
     try:
-        worker = await asyncio.wrap_future(opened)
+        opening = pool.submit(baseline_process.open_store, store_file, site_id)
+        worker_pid = await _await_step(opening)
         # Deliberately blocking: the loop must not run while the snapshot is
-        # pinned (see step 2). BEGIN + one indexed read; readers do not wait in WAL.
-        executor.submit(_pin_snapshot, worker).result()
-        step = executor.submit(_plan_and_write, worker)
+        # pinned (see step 2). BEGIN + one indexed read; readers do not wait in
+        # WAL, so this is about a millisecond. Bounded all the same: a live but
+        # stuck worker must fail this pass, never freeze the daemon.
         try:
-            await asyncio.wrap_future(step)
-        except asyncio.CancelledError:
-            step.add_done_callback(_log_if_orphaned)
-            raise
+            pool.submit(baseline_process.pin_snapshot).result(timeout=_PIN_TIMEOUT_S)
+        except FuturesTimeoutError:
+            raise RuntimeError(
+                f"the baseline worker did not pin its snapshot within {_PIN_TIMEOUT_S:g} s"
+            ) from None
+        updated = await _await_step(pool.submit(plan, ts, config))
+        return BaselinePassResult(updated=int(updated), worker_pid=int(worker_pid))
     finally:
-        executor.submit(_close, opened)
-        executor.shutdown(wait=False)
+        try:
+            pool.submit(baseline_process.close_store).add_done_callback(_log_close_failure)
+        except BrokenProcessPool:
+            # The worker died (or never started): it holds no connection, and the
+            # step that saw the breakage already raised to the firewall.
+            pass
+        except Exception:  # noqa: BLE001 - cleanup must reach the shutdown below
+            logger.warning(
+                "baseline pass could not queue its worker's close; the worker's exit "
+                "closes the connection",
+                exc_info=True,
+            )
+        finally:
+            pool.shutdown(wait=False)
+
+
+async def _await_step(step: "Future[Any]") -> Any:
+    """Await a worker step; if the job is cancelled, the step still logs its failure."""
+    try:
+        return await asyncio.wrap_future(step)
+    except asyncio.CancelledError:
+        step.add_done_callback(_log_if_orphaned)
+        raise
 
 
 def _recompute_sle_after_backfill(
@@ -537,7 +573,7 @@ def _add_analysis_jobs(
     All four analysis surfaces run in the single daemon process (ARCHITECTURE.md
     section 3). The light ones run on the event-loop thread against the same
     loop-bound store the collector writes to; the heavy ``baseline`` pass runs in
-    a worker thread on its own connection so the API keeps answering:
+    a worker process on its own connection so the API keeps answering:
 
     * ``detect_fast|window|detect_daily`` — the three detector tiers, registered by
       :func:`~netadmin.detect.engine.schedule_detection`; each pass records its own
@@ -581,7 +617,7 @@ def _add_analysis_jobs(
     store_file = store.db_file
 
     async def _baseline_work(ts: int) -> None:
-        await _baseline_pass_off_loop(store_file, store.site_id, baselines, ts)
+        await _baseline_pass_off_loop(store_file, store.site_id, baselines.config(), ts)
 
     def _sle_work(ts: int) -> None:
         # The last complete bucket: the bucket containing ``ts`` is still filling.

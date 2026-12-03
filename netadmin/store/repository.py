@@ -365,8 +365,8 @@ class Repository:
         """The database file this repository's connection has open.
 
         For work that must open its own connection to the same store, such as an
-        analysis pass in a worker thread (a sqlite3 connection belongs to the
-        thread that made it). Raises when the store has no file (an in-memory
+        analysis pass in a worker process (a connection cannot be shared across
+        threads or processes). Raises when the store has no file (an in-memory
         database), because a second connection could not reach the same data.
         """
         for row in self._conn.execute("PRAGMA database_list").fetchall():
